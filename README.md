@@ -24,6 +24,7 @@ kısa fikir ──► Gemini: yönetmen brief'i ──► Gemini: H3 prompt'u (r
 - **Otomatik kontrol:** Kesme zamanları prompt'la karşılaştırılır; donmuş kareler, sondaki bozulma, stil tutarlılığı ve konuşma varlığı ölçülür. Ses -16 LUFS'a dengelenir; temas sayfası ve %100 kırpıntılar çıkarılır.
 - **İzleme geri bildirimi:** Hangi kelimenin nasıl duyulduğu (ör. `boş → bos`), diğer kusurlar ve verilen karar her video için kaydedilir. `geri_bildirim.jsonl` ve özet `geri_bildirim_raporu.md` Drive'da oturumlar arasında birikir; arayüzde **📝 İzleme Geri Bildirimi** bölümünden de görülür. Orada her fark “Gemini yanlış duymuş” ya da “Gerçekten yanlış söylenmiş” diye işaretlenebilir; rapor yanlış alarmları ve gereksiz yeniden üretimleri ayrı sayar. Gemini'nin kaçırdığı hatayı da buradan ekleyebilirsiniz.
 - **Kör dinleme:** Replikler ayrı bir istekte, prompt gösterilmeden yalnızca sesten yazıya dökülür; model beklenen repliği görünce telaffuz hatasını düzeltip yazıyordu. Replikli video başına bir ek istek harcar. Bitmiş videolarda denemek için: `python tools/kor_dinleme_testi.py video.mp4 --beklenen "Dede, bir numaralı koltuk boş mu?"` Uzun video modunda otomatik izleme olmadığı için kayıt tutulmaz.
+- **Dışarıdan ses (🎙️ Ses dosyaları):** Referans görselle birlikte ses de verilebilir. **Ses tınısı** seçilirse H3 replikleri o sese benzeterek kendisi söyler; **Hazır replik** seçilirse kayıttaki konuşma karakterin sesi olarak kullanılır (kayıt, prompt'taki repliği kelimesi kelimesine okumalıdır). Uzun videoda tını karakterin konuştuğu her bloğa, replik yalnızca seçilen bloğa uygulanır. Video/blok başına en fazla 3 kayıt, toplam 15 saniye. Prompt kutusundaki metin değişmez; `<Audio N>` tanımları üretim anında eklenir ve `bilgi.json` içinde `sesli_prompt` olarak saklanır. Dudak uyumu ve kaydın birebir korunması H3'e bağlıdır, garanti değildir.
 - **Kesintiye dayanıklı:** Üretim arka planda koşar; tarayıcı sekmesi kapansa da video kopyalanır, kontrol edilir ve Drive'a yazılır. Geri dönünce **📂 Son Üretimleri Yükle** süren işi izler ya da sonuçları yükler.
 
 ## Hızlı başlangıç (Colab)
@@ -100,6 +101,7 @@ Arayüzü GPU'suz denemek için: `H3APP_FAKE=1 H3APP_FAKE_VIDEO=ornek.mp4 H3APP_
 | `h3app/comfy_client.py` | Arka plandaki ComfyUI sunucusu ve iş kuyruğu |
 | `h3app/qa.py` | Otomatik kalite kontrolü ve ses dengeleme |
 | `h3app/assemble.py` | Uzun video bloklarının birleştirilmesi ve ses miksajı |
+| `h3app/ref_audio.py` | Dışarıdan ses: ses tınısı ve hazır replik kayıtlarını prompt'a ve H3'e bağlar |
 | `h3app/feedback.py` | İzleme geçmişi: yanlış çıkan kelimeler, kusurlar, özet rapor |
 | `h3app/ui.py` | Gradio arayüzü, arka plan işleri, Drive'a kayıt |
 | `build_notebook.py` | Paketi tek bir Colab notebook'una çevirir |

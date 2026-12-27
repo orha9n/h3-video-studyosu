@@ -14,7 +14,7 @@ import time
 
 import gradio as gr
 
-from . import assemble, comfy_client, config, feedback, graphs, prompt_audit, prompt_writer, qa, review, setup_env
+from . import assemble, comfy_client, config, feedback, graphs, prompt_audit, prompt_writer, qa, ref_audio, review, setup_env
 
 FAKE = os.environ.get("H3APP_FAKE") == "1"   # yerel arayüz testi: GPU ve Gemini olmadan
 # H3APP_FAKE=1 ile birlikte H3APP_REAL_GEMINI=1: video sahte, Gemini gerçek (yerel prompt denemesi)
@@ -196,6 +196,90 @@ def _roles_from_inputs(vals):
     return [{"role": vals[i] or prompt_writer.ROLE_CHARACTER, "name": (vals[m + i] or "").strip()} for i in range(m)]
 
 
+AUDIO_ROLES = [("Ses tınısı (replikleri H3 söyler)", ref_audio.TIMBRE), ("Hazır replik (kayıt kullanılır)", ref_audio.DIALOGUE)]
+
+
+def _on_audio(files, ref_roles, refs):
+    """Ses yüklenince her dosya için rol, karakter ve blok satırı; ilk değerler dosya adından tahmin edilir."""
+    paths = [f if isinstance(f, str) else f.name for f in (files or [])][:config.MAX_AUDIO_FILES]
+    specs = [s for s in _roles(ref_roles, refs) if s["char"]]
+    names = [s["name"] for s in specs]
+    chars = [(f"Karakter {i + 1}" + (f" — {names[i]}" if i < len(names) and names[i] else ""), i + 1)
+             for i in range(max(len(specs), 1))]
+    rows, roles, who, where = [], [], [], []
+    for i in range(config.MAX_AUDIO_FILES):
+        on = i < len(paths)
+        role, char, block = ref_audio.guess(paths[i], names) if on else (ref_audio.TIMBRE, 1, 0)
+        rows.append(gr.update(visible=on))
+        roles.append(gr.update(value=role, label=os.path.basename(paths[i]) if on else f"Ses {i + 1}"))
+        who.append(gr.update(choices=chars, value=min(char, len(chars))))
+        where.append(gr.update(value=block))
+    return (*rows, *roles, *who, *where)
+
+
+def _audio_specs(vals):
+    """[dosyalar, roller…, karakterler…, bloklar…] bileşen değerlerinden ses listesi."""
+    n = config.MAX_AUDIO_FILES
+    files = [f if isinstance(f, str) else f.name for f in (vals[0] or [])][:n]
+    return [{"path": p, "role": vals[1 + i] or ref_audio.TIMBRE, "char": int(vals[1 + n + i] or 1),
+             "block": int(vals[1 + 2 * n + i] or 0)} for i, p in enumerate(files)]
+
+
+def _with_audio(fn, inputs, audio_inputs):
+    """İşleyicinin sonuna ses listesini ekler; değerler tıklama anında okunur."""
+    k = len(audio_inputs)
+
+    def wrapped(*a):
+        yield from fn(*a[:-k], audio=_audio_specs(a[-k:]))
+    wrapped.__name__ = getattr(fn, "__name__", "handler")
+    return wrapped, [*inputs, *audio_inputs]
+
+
+def _plan_audio(blocks, audio, roles, n_images, say):
+    """Her blok için (H3'e gidecek prompt, kayıtlar). Hata varsa None; üretim başlamaz."""
+    if not audio:
+        return {b["block"]: (b["prompt"], []) for b in blocks}
+    if not n_images:
+        say("❌ Üretim başlatılmadı: ses dosyası yalnızca referans görselle birlikte kullanılabilir.")
+        return None
+    pictures = {s["char"]: i for i, s in enumerate(roles, 1) if s["char"]}
+    out, errors, used = {}, [], set()
+    many = len(blocks) > 1
+    for b in blocks:
+        try:
+            items, errs, notes = ref_audio.plan(audio, b["prompt"], b["block"], b["seconds"], pictures, many)
+        except Exception as e:
+            items, errs, notes = [], [str(e)], []
+        errors += [e for e in errs if e not in errors]
+        for n in notes:
+            say("ℹ️ " + n)
+        used |= {i["path"] for i in items}
+        out[b["block"]] = (ref_audio.inject(b["prompt"], items) if items and not errs else b["prompt"], items)
+        if items and not errs:
+            say(f"🎙️ {'Blok ' + str(b['block']) + ': ' if many else ''}" + " · ".join(
+                f"<Audio {j}> {os.path.basename(i['path'])} (Karakter {i['char']}, {ref_audio.ROLE_TR[i['role']]})"
+                for j, i in enumerate(items, 1)))
+    if errors:
+        say("❌ Üretim başlatılmadı, ses dosyalarında sorun var: " + " | ".join(errors))
+        return None
+    numbers = {b["block"] for b in blocks}
+    idle = [os.path.basename(a["path"]) for a in audio if a["path"] not in used and (a["block"] in numbers or not a["block"])]
+    if idle:
+        say("ℹ️ Bu üretimde kullanılmayan ses dosyaları: " + ", ".join(idle))
+    return out
+
+
+def _load_audio(items, stamp, block):
+    """Kayıtları ComfyUI/input altına hazırlar; dosya adlarını <Audio N> sırasıyla döner."""
+    folder, names = os.path.join(config.COMFY_DIR, "input"), []
+    os.makedirs(folder, exist_ok=True)
+    for j, item in enumerate(items, 1):
+        name = f"h3app_{stamp}_b{block}_ses{j}_{time.time_ns()}.wav"
+        ref_audio.prepare(item, os.path.join(folder, name))
+        names.append(name)
+    return names
+
+
 def _live_roles(fn, inputs, state, role_inputs):
     """İşleyicinin girdilerindeki rol State'ini, rol menüleri ve ad kutularının kendisiyle değiştirir.
     17.11.2026: ad kutusu her tuşta State'e yazıyordu; Colab proxy'si güncellemeyi geciktirince "Patron Kedi"
@@ -203,11 +287,11 @@ def _live_roles(fn, inputs, state, role_inputs):
     i = next(j for j, c in enumerate(inputs) if c is state)
     k = len(role_inputs)
     if inspect.isgeneratorfunction(fn):
-        def wrapped(*a):
-            yield from fn(*a[:i], _roles_from_inputs(a[i:i + k]), *a[i + k:])
+        def wrapped(*a, **kw):
+            yield from fn(*a[:i], _roles_from_inputs(a[i:i + k]), *a[i + k:], **kw)
     else:
-        def wrapped(*a):
-            return fn(*a[:i], _roles_from_inputs(a[i:i + k]), *a[i + k:])
+        def wrapped(*a, **kw):
+            return fn(*a[:i], _roles_from_inputs(a[i:i + k]), *a[i + k:], **kw)
     wrapped.__name__ = getattr(fn, "__name__", "handler")
     return wrapped, list(inputs[:i]) + list(role_inputs) + list(inputs[i + 1:])
 
@@ -562,7 +646,7 @@ def _assemble_method(bstate, method, audio_mode, music_file, keep_ambient, say):
 
 def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, music_file, keep_ambient,
                   methods, resolution, seed, idea, refs, style=config.DEFAULT_STYLE, picks=None, styled=None,
-                  ref_roles=None):
+                  ref_roles=None, audio=None):
     """Çok çekimli uzun video üretici: her bloğu sırayla üretir, anında diske/Drive'a yazar ve birleştirir."""
     log, finals, files, sheets, bvideos = [], {m: None for m in config.METHODS}, [], [], []
     bstate = {}
@@ -585,7 +669,9 @@ def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, 
         yield out(); return
     if audio_mode == "music" and not music_file:
         say("⚠️ Müzikli mod seçildi ancak müzik dosyası yüklenmedi; video ortam sesiyle/sessiz birleştirilecek.")
-    if not _audit_gate(blocks, len(_refs(refs, style, picks, styled)), say):
+    n_images = len(_refs(refs, style, picks, styled))
+    sent = _plan_audio(blocks, audio, _roles(ref_roles, refs), n_images, say)
+    if sent is None or not _audit_gate([{**b, "prompt": sent[b["block"]][0]} for b in blocks], n_images, say):
         yield out(); return
     if not _lock.acquire(blocking=False):
         say("❌ Başka bir üretim sürüyor; bitmesini bekleyin.")
@@ -620,7 +706,7 @@ def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, 
             "uzun_video": True, "stamp": stamp, "resolution": resolution, "style": style, "audio_mode": audio_mode,
             "fikir": idea, "world_anchor": world_anchor or "", "shots": shots,
             "gemini_modelleri": dict(prompt_writer.used_models),
-            "ref_names": ref_names, "images": images, "roller": _roles(ref_roles, refs),
+            "ref_names": ref_names, "images": images, "roller": _roles(ref_roles, refs), "sesler": list(audio or []),
             "methods": list(methods), "blocks": {}, "finals": {},
         }
         _write_json(info_file, bstate)
@@ -636,8 +722,11 @@ def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, 
             pfile = os.path.join(config.OUTPUT_DIR, f"{stamp}_blok{bnum}_prompt.txt")
             open(pfile, "w", encoding="utf-8").write(bprompt + "\n")
             files.append(pfile)
+            if sent[bnum][1]:
+                bstate["blocks"][bnum]["sesli_prompt"] = sent[bnum][0]
             _write_json(info_file, bstate)
             _sync_to_drive([pfile, info_file])
+            audio_names = [] if FAKE else _load_audio(sent[bnum][1], stamp, bnum)
             for method in active_methods:
                 name = f"{stamp}_blok{bnum}_{config.METHODS[method]['file']}_seed{bseed}.mp4"
                 dest = os.path.join(config.OUTPUT_DIR, name)
@@ -649,8 +738,9 @@ def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, 
                     shutil.copyfile(os.environ["H3APP_FAKE_VIDEO"], dest)
                 else:
                     te = setup_env.text_encoder_role()
-                    grf = graphs.build(method, bprompt, bseed, width, height, frames, te,
-                                       prefix=f"h3app/{stamp}_b{bnum}_{method}", ref_images=ref_names)
+                    grf = graphs.build(method, sent[bnum][0], bseed, width, height, frames, te,
+                                       prefix=f"h3app/{stamp}_b{bnum}_{method}", ref_images=ref_names,
+                                       ref_audios=audio_names)
                     shown = 0
                     for sec in comfy_client.run(grf, dest):
                         if sec // 60 > shown:
@@ -695,7 +785,7 @@ def _generate_long_job(block_prompts_text, world_anchor, shot_rows, audio_mode, 
     yield out()
 
 
-def _reroll_job(block_num, new_seed, method, block_prompts_text, audio_mode, music_file, keep_ambient, bstate):
+def _reroll_job(block_num, new_seed, method, block_prompts_text, audio_mode, music_file, keep_ambient, bstate, audio=None):
     """Yalnızca seçilen bloğu yeni seed ile yeniden üretir ve diğer bloklarla anında yeniden birleştirir."""
     log, finals, files, sheets, bvideos = [], {m: None for m in config.METHODS}, [], [], []
 
@@ -714,8 +804,13 @@ def _reroll_job(block_num, new_seed, method, block_prompts_text, audio_mode, mus
         say(f"❌ Blok {bnum} mevcut üretimde bulunamadı.")
         yield out(); return
     edited = {b["block"]: b["prompt"] for b in _parse_block_prompts(block_prompts_text)}.get(bnum)
-    if not _audit_gate([{"block": bnum, "seconds": bstate["blocks"][bnum]["seconds"],
-                         "prompt": edited or bstate["blocks"][bnum]["prompt"]}], len(bstate.get("images") or []), say,
+    one = {"block": bnum, "seconds": bstate["blocks"][bnum]["seconds"], "prompt": edited or bstate["blocks"][bnum]["prompt"]}
+    n_images = len(bstate.get("images") or [])
+    # Alandaki dosyalar geçerlidir (kötü kaydı değiştirebilmek için); alan boşsa ilk üretimdekiler kullanılır
+    audio = [a for a in (audio or bstate.get("sesler") or []) if a["block"] in (0, bnum) and os.path.isfile(a["path"])
+             and not (a["role"] == ref_audio.DIALOGUE and not a["block"] and len(bstate["blocks"]) > 1)]
+    sent = _plan_audio([one], audio, bstate.get("roller") or [], n_images, say)
+    if sent is None or not _audit_gate([{**one, "prompt": sent[bnum][0]}], n_images, say,
                        others=[{"block": k, "prompt": v["prompt"]} for k, v in bstate["blocks"].items() if k != bnum]):
         yield out(); return
     if not _lock.acquire(blocking=False):
@@ -744,9 +839,10 @@ def _reroll_job(block_num, new_seed, method, block_prompts_text, audio_mode, mus
         else:
             te = setup_env.text_encoder_role()
             yield from _heartbeat(lambda: comfy_client.start(log=say), out)
-            grf = graphs.build(method, bprompt, bseed, width, height, frames, te,
+            grf = graphs.build(method, sent[bnum][0], bseed, width, height, frames, te,
                                prefix=f"h3app/{stamp}_b{bnum}_{method}_s{bseed}",
-                               ref_images=bstate.get("ref_names") or [])
+                               ref_images=bstate.get("ref_names") or [],
+                               ref_audios=_load_audio(sent[bnum][1], stamp, bnum))
             for _ in comfy_client.run(grf, dest):
                 yield out()
         qa.normalize_audio(dest)
@@ -813,7 +909,7 @@ def reassemble_blocks(audio_mode, music_file, keep_ambient, bstate):
 
 def _generate_job(h3_prompt, methods, resolution, seconds, seed, idea, brief, refs, style=config.DEFAULT_STYLE,
              picks=None, styled=None, ref_roles=None, review_on=True, review_retries=config.REVIEW_RETRIES,
-             typed_key=None):
+             typed_key=None, audio=None):
     """Generator: (günlük, taslak video, final video, indirilecek dosyalar, kontrol görselleri).
     review_on: her video Gemini ile izlenir; yüksek önemde kusur varsa yeni seed ile en fazla `review_retries`
     kez yeniden üretilir ve en az kusurlu aday seçilir."""
@@ -834,7 +930,9 @@ def _generate_job(h3_prompt, methods, resolution, seconds, seed, idea, brief, re
         yield out(); return
     request = (brief or "").strip() or (idea or "").strip()
     images = _refs(refs, style, picks, styled)
-    if not _audit_gate([{"block": 1, "seconds": int(seconds), "prompt": h3_prompt}], len(images), say):
+    one = {"block": 1, "seconds": int(seconds), "prompt": h3_prompt}
+    sent = _plan_audio([one], [{**a, "block": 0} for a in audio or []], _roles(ref_roles, refs), len(images), say)
+    if sent is None or not _audit_gate([{**one, "prompt": sent[1][0]}], len(images), say):
         yield out(); return
     problems = prompt_writer.check(h3_prompt, request, len(images), style, roles=_roles(ref_roles, refs))
     if problems:
@@ -855,9 +953,12 @@ def _generate_job(h3_prompt, methods, resolution, seconds, seed, idea, brief, re
                 "gemini_modelleri": dict(prompt_writer.used_models),
                 "roller": _roles(ref_roles, refs),
                 "referanslar": [os.path.basename(p) for p in images],
+                "sesler": [{k: v for k, v in i.items() if k != "path"} | {"dosya": os.path.basename(i["path"])} for i in sent[1][1]],
                 "yontemler": methods, "seed": int(seed), "boyut": [width, height],
                 "kare": frames, "saniye": round(frames / 24, 2), "videolar": {}}
-        ref_names = []
+        if sent[1][1]:
+            info["sesli_prompt"] = sent[1][0]
+        ref_names, audio_names = [], []
         if FAKE:
             say("Test modu: kurulum atlandı.")
         else:
@@ -876,6 +977,7 @@ def _generate_job(h3_prompt, methods, resolution, seconds, seed, idea, brief, re
                 os.makedirs(os.path.join(config.COMFY_DIR, "input"), exist_ok=True)
                 shutil.copyfile(src, os.path.join(config.COMFY_DIR, "input", name))
                 ref_names.append(name)
+            audio_names = _load_audio(sent[1][1], stamp, 1)
             if images:
                 say(f"Referanslı mod (Ref2VA): {len(images)} görsel <Picture 1…{len(images)}> olarak verildi — "
                     f"{roles_summary(ref_roles, refs)}.")
@@ -910,8 +1012,8 @@ def _generate_job(h3_prompt, methods, resolution, seconds, seed, idea, brief, re
                 shutil.copyfile(os.environ["H3APP_FAKE_VIDEO"], dest)
             else:
                 te = setup_env.text_encoder_role()
-                g = graphs.build(method, h3_prompt.strip(), s_used, width, height, frames, te,
-                                 prefix=f"h3app/{stamp}_{method}", ref_images=ref_names)
+                g = graphs.build(method, sent[1][0].strip(), s_used, width, height, frames, te,
+                                 prefix=f"h3app/{stamp}_{method}", ref_images=ref_names, ref_audios=audio_names)
                 shown = 0
                 for sec in comfy_client.run(g, dest):
                     if sec // 60 > shown:
@@ -1248,7 +1350,7 @@ QUICK_METHODS = [(config.METHODS[k]["label"], k) for k in ("pika", "turbo", "h3"
 
 
 def _quick_job(idea, seconds, style, method, resolution, seed, model, typed_key, refs=None, ref_roles=None,
-               picks=None, styled=None, review_on=True, review_retries=config.REVIEW_RETRIES):
+               picks=None, styled=None, review_on=True, review_retries=config.REVIEW_RETRIES, audio=None):
     """Generator: (durum, brief, H3 prompt'u, video, indirilecek dosyalar, ayrıntılı günlük)."""
     state = {"status": "", "brief": "", "prompt": "", "video": None, "files": None, "log": ""}
 
@@ -1305,7 +1407,7 @@ def _quick_job(idea, seconds, style, method, resolution, seed, model, typed_key,
     last_log = ""
     for log, v_left, v_right, files, _sheets in _generate_job(state["prompt"], [method], resolution, seconds, seed,
                                                             idea, state["brief"], refs, style, picks, styled,
-                                                            ref_roles, review_on, review_retries, typed_key):
+                                                            ref_roles, review_on, review_retries, typed_key, audio):
         last_log = log or ""
         state["log"] = (pre + "\n" + last_log).strip()
         state["files"] = files
@@ -1437,6 +1539,24 @@ def build():
                                                  placeholder="ör. Çaycı Ahmet", scale=2))
                 role_rows.append(row)
             ref_roles = gr.State([])
+        with gr.Accordion("🎙️ Ses dosyaları (isteğe bağlı): karakterler nasıl konuşsun?", open=False):
+            gr.Markdown("**Ses tınısı:** 5–8 saniyelik temiz bir örnek verin; ne söylendiği önemsizdir. Replikleri H3 o sese "
+                        "benzeterek kendisi söyler.\n\n**Hazır replik:** Prompt'taki repliği kelimesi kelimesine okuyan kayıt "
+                        "verin; H3 görüntüyü bu sese göre üretir. Karakter bir blokta iki kez konuşuyorsa ikisini sırayla tek "
+                        "dosyada okuyun.\n\nVideo ya da blok başına en fazla 3 dosya, toplam 15 saniye. Önce karakter "
+                        "görsellerini yükleyin. Dosyaya `blok4_hasan.wav` gibi ad verirseniz seçimler kendiliğinden dolar. "
+                        "Kendi sesinizi ya da izinli bir sesi kullanın.", elem_classes="h3-note")
+            audio_files = gr.File(label=f"Ses dosyaları (en fazla {config.MAX_AUDIO_FILES})", file_count="multiple",
+                                  file_types=list(ref_audio.EXTENSIONS), elem_id="ses-dosyalari")
+            au_rows, au_roles, au_chars, au_blocks = [], [], [], []
+            for i in range(config.MAX_AUDIO_FILES):
+                with gr.Row(visible=False) as row:
+                    au_roles.append(gr.Dropdown(AUDIO_ROLES, value=ref_audio.TIMBRE, label=f"Ses {i + 1}", scale=2))
+                    au_chars.append(gr.Dropdown([("Karakter 1", 1)], value=1, label="Kim?", scale=1))
+                    au_blocks.append(gr.Dropdown([("Konuştuğu her blok", 0)] + [(f"Blok {n}", n) for n in range(1, 21)],
+                                                 value=0, label="Hangi blok? (uzun video)", scale=1))
+                au_rows.append(row)
+            audio_inputs = [audio_files, *au_roles, *au_chars, *au_blocks]
         style = gr.Radio([(v["label"], k) for k, v in config.STYLES.items()], value=config.DEFAULT_STYLE,
                          label="Stil (prompt'tan önce seçin)")
         with gr.Accordion("Çizgi / 3D stilde karakter görseli", open=False):
@@ -1565,6 +1685,11 @@ def build():
         def live(fn, inputs):
             return _live_roles(fn, inputs, ref_roles, role_inputs)
 
+        def sound(pair):
+            return _with_audio(*pair, audio_inputs)
+
+        audio_files.change(lambda f, r, *v: _on_audio(f, _roles_from_inputs(v), r), [audio_files, refs, *role_inputs],
+                           [*au_rows, *au_roles, *au_chars, *au_blocks])
         refs.change(_on_refs, [refs], [ref_preview, *role_rows, *role_dds, *role_names, ref_roles])
         for comp in [*role_dds, *role_names]:
             comp.change(_collect_roles, [refs, *role_dds, *role_names], [ref_roles, ref_preview])
@@ -1574,8 +1699,8 @@ def build():
                          [brief, rewrite_msg])
         rewrite_btn.click(*live(do_rewrite, [idea, brief, seconds, model, key, refs, style, picks, styled, ref_roles]),
                           [h3_prompt, rewrite_msg])
-        gen_btn.click(*live(generate, [h3_prompt, methods, resolution, seconds, seed, idea, brief, refs, style, picks,
-                                       styled, ref_roles, review_on, review_retries, key]),
+        gen_btn.click(*sound(live(generate, [h3_prompt, methods, resolution, seconds, seed, idea, brief, refs, style, picks,
+                                             styled, ref_roles, review_on, review_retries, key])),
                       [logbox, pika_video, h3_video, files, checks], concurrency_limit=1)
         load_btn.click(
             load_or_follow,
@@ -1592,15 +1717,15 @@ def build():
             [block_prompts_box, reroll_block_num, long_msg],
         )
         gen_blocks_btn.click(
-            *live(generate_long,
-                  [block_prompts_box, world_anchor, shot_table, audio_mode, music_file, keep_ambient,
-                   methods, resolution, seed, idea, refs, style, picks, styled, ref_roles]),
+            *sound(live(generate_long,
+                        [block_prompts_box, world_anchor, shot_table, audio_mode, music_file, keep_ambient,
+                         methods, resolution, seed, idea, refs, style, picks, styled, ref_roles])),
             [logbox, pika_video, h3_video, block_videos_gallery, files, checks, blocks_state],
             concurrency_limit=1,
         )
         reroll_btn.click(
-            reroll_block,
-            [reroll_block_num, reroll_seed, reroll_method, block_prompts_box, audio_mode, music_file, keep_ambient, blocks_state],
+            *sound((reroll_block, [reroll_block_num, reroll_seed, reroll_method, block_prompts_box, audio_mode, music_file,
+                                   keep_ambient, blocks_state])),
             [logbox, pika_video, h3_video, block_videos_gallery, files, checks, blocks_state],
             concurrency_limit=1,
         )
@@ -1609,9 +1734,9 @@ def build():
             [audio_mode, music_file, keep_ambient, blocks_state],
             [logbox, pika_video, h3_video, files],
         )
-        q_btn.click(*live(quick_generate,
-                          [q_idea, q_seconds, q_style, q_method, resolution, seed, model, key, refs, ref_roles, picks,
-                           styled, review_on, review_retries]),
+        q_btn.click(*sound(live(quick_generate,
+                                [q_idea, q_seconds, q_style, q_method, resolution, seed, model, key, refs, ref_roles, picks,
+                                 styled, review_on, review_retries])),
                     [q_status, brief, h3_prompt, q_video, q_files, q_log], concurrency_limit=1)
         # Stil seçimi iki yerde: kullanıcı hangisini değiştirirse öbürü de aynı olur (yalnızca elle değişimde)
         q_style.input(lambda v: v, q_style, style)

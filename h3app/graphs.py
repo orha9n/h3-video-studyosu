@@ -10,12 +10,16 @@ def _name(role):
     return os.path.basename(config.MODELS[role][0])
 
 
-def build(method, prompt, seed, width, height, frames, text_encoder="te_nvfp4", prefix="h3app/video", ref_images=()):
+def build(method, prompt, seed, width, height, frames, text_encoder="te_nvfp4", prefix="h3app/video", ref_images=(),
+          ref_audios=()):
     """ref_images boşsa metinden video (T2VA); doluysa ComfyUI/input altındaki görsellerle referanslı video
-    (Ref2VA, resmi `video_pika_h3_flex_ref2va` / `video_minimax_h3_r2v` şablonları)."""
+    (Ref2VA, resmi `video_pika_h3_flex_ref2va` / `video_minimax_h3_r2v` şablonları). ref_audios: ComfyUI/input altındaki ses dosyaları,
+    <Audio 1..3> sırasıyla; yalnızca referans görselle birlikte kullanılır."""
     if method not in config.METHODS:
         raise ValueError(f"Bilinmeyen yöntem: {method}")
     ref = bool(ref_images)
+    if ref_audios and not ref:
+        raise ValueError("Ses dosyası yalnızca referans görselle birlikte kullanılabilir.")
     g = {
         "unet": {"class_type": "UNETLoader", "inputs": {"unet_name": _name("unet_ref" if ref else "unet"), "weight_dtype": "default"}},
         "clip": {"class_type": "CLIPLoader", "inputs": {"clip_name": _name(text_encoder), "type": "minimax", "device": "default"}},
@@ -38,6 +42,9 @@ def build(method, prompt, seed, width, height, frames, text_encoder="te_nvfp4", 
         for i, name in enumerate(ref_images):
             g[f"img{i}"] = {"class_type": "LoadImage", "inputs": {"image": name}}
             cond[f"ref_images.ref_image_{i}"] = [f"img{i}", 0]
+        for i, name in enumerate(ref_audios):
+            g[f"aud{i}"] = {"class_type": "LoadAudio", "inputs": {"audio": name}}
+            cond[f"ref_audios.ref_audio_{i}"] = [f"aud{i}", 0]
         g["cond"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": cond}
     if method == "pika":
         g["lora"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["unet", 0],

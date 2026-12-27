@@ -139,6 +139,7 @@ MIN_SECONDS, MAX_SECONDS = 4, 15
 MAX_TOTAL_SECONDS = 60      # Çok çekimli uzun video üst sınırı (4 blok × 15 sn)
 MIN_SHOT_SECONDS, MAX_SHOT_SECONDS = 2, 15
 MAX_BLOCKS = 4
+MAX_AUDIO_FILES = 12        # Yüklenebilecek ses dosyası; blok başına en fazla 3 kullanılır (ref_audio)
 MAX_REF_IMAGES = 9          # H3 Ref2VA en fazla 9 referans görsel alır
 
 AUDIO_MODES = {
